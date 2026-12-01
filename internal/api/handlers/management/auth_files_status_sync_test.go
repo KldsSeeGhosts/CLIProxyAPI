@@ -43,6 +43,15 @@ func TestPatchAuthFileStatusInvokesPostAuthPersistHook(t *testing.T) {
 		t.Fatalf("register auth: %v", errRegister)
 	}
 
+	// The quota failure marks the enabled credential unavailable. Disabling it
+	// clears the cooldown, but re-enabling must clear the stale availability flag.
+	retry := time.Hour
+	manager.MarkResult(context.Background(), coreauth.Result{
+		AuthID:     fileName,
+		Provider:   "codex",
+		RetryAfter: &retry,
+		Error:      &coreauth.Error{HTTPStatus: http.StatusTooManyRequests},
+	})
 	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
 
 	var hookCalls []*coreauth.Auth
@@ -89,6 +98,41 @@ func TestPatchAuthFileStatusInvokesPostAuthPersistHook(t *testing.T) {
 	}
 	if hookCalls[1].Disabled {
 		t.Fatalf("expected second hook call auth to be enabled, got %+v", hookCalls[1])
+	}
+	if hookCalls[1].Unavailable || !hookCalls[1].NextRetryAfter.IsZero() || hookCalls[1].Quota.Exceeded {
+		t.Fatal("re-enabled credential still has a routing block")
+	}
+}
+
+func TestPatchAuthFileStatusDoesNotClearCooldownWhenAlreadyEnabled(t *testing.T) {
+	dir := t.TempDir()
+	name := "codex-cooling.json"
+	manager := coreauth.NewManager(nil, nil, nil)
+	_, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID: name, FileName: name, Provider: "codex", Status: coreauth.StatusActive,
+		Attributes: map[string]string{"path": filepath.Join(dir, name)},
+	})
+	if errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	retry := time.Hour
+	manager.MarkResult(context.Background(), coreauth.Result{
+		AuthID: name, Provider: "codex", RetryAfter: &retry,
+		Error: &coreauth.Error{HTTPStatus: http.StatusTooManyRequests},
+	})
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: dir}, manager)
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/status",
+		strings.NewReader(`{"name":"codex-cooling.json","disabled":false}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	h.PatchAuthFileStatus(ctx)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	current, ok := manager.GetByID(name)
+	if !ok || !current.Unavailable || !current.NextRetryAfter.After(time.Now()) || !current.Quota.Exceeded {
+		t.Fatal("repeat enable cleared an active quota cooldown")
 	}
 }
 

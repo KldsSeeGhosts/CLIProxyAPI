@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
@@ -728,6 +729,17 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		cooldownStateChanged = clearCooldownStateForAuth(auth, now) || cooldownStateChanged
 	} else if m.cooldownDisabledForAuth(auth) {
 		cooldownStateChanged = clearDisabledCooldownStateForAuth(auth, now) || cooldownStateChanged
+	} else if isAuthDisabled(existing) && auth.Status == StatusActive && auth.Unavailable &&
+		!auth.RequiresSignIn && auth.RejectedAccessToken == "" && auth.RejectedSIWCAccessToken == "" &&
+		!isAuthActiveCooldown(auth, now) &&
+		(auth.LastError == nil || statusCodeFromResult(auth.LastError) == http.StatusTooManyRequests) {
+		// Disabling clears quota timers but can leave Unavailable set. Recompute
+		// it only on re-enable, without clearing auth failures or live cooldowns.
+		updateAggregatedAvailability(auth, now)
+		if !auth.Unavailable {
+			auth.LastError = nil
+			cooldownStateChanged = true
+		}
 	}
 	if existing.Metadata != nil {
 		if persistedHints, hasHints := existing.Metadata["antigravity_capability_hints"]; hasHints {
